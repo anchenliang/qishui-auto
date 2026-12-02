@@ -1,0 +1,15 @@
+# 运行产物
+debug_clicks/
+__pycache__/
+*.pyc
+
+# 无线调试配置（记录本机手机 IP，因人而异，不应提交）
+wireless_ip.txt
+
+# adb 工具链二进制（体积较大，请自行放置 platform-tools）
+adb.exe
+AdbWinApi.dll
+AdbWinUsbApi.dll
+
+# 工作区辅助文件
+.workbuddy/

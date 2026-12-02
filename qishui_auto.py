@@ -37,6 +37,11 @@ SAVE_CLICK_DEBUG = True
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEBUG_DIR = os.path.join(SCRIPT_DIR, "debug_clicks")
+# 无线调试：由「开启无线调试.bat」写入手机 IP
+WIRELESS_IP_FILE = os.path.join(SCRIPT_DIR, "wireless_ip.txt")
+WIRELESS_PORT = 5555
+# USB 和无线同时在线时 adb 会报 more than one device，这里锁定一个
+ADB_SERIAL = None
 ocr_engine = None
 click_seq = 0
 
@@ -50,16 +55,120 @@ def get_ocr():
     return ocr_engine
 
 
+def adb_prefix():
+    """给所有 adb 命令加上 -s，避免多设备时报 more than one device"""
+    return ["adb"] + (["-s", ADB_SERIAL] if ADB_SERIAL else [])
+
+
 def adb_command(cmd):
-    return subprocess.run(["adb"] + cmd, capture_output=True, text=True)
+    return subprocess.run(adb_prefix() + list(cmd), capture_output=True, text=True)
 
 
 def screenshot():
-    result = subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True)
+    result = subprocess.run(adb_prefix() + ["exec-out", "screencap", "-p"], capture_output=True)
     if result.returncode != 0 or not result.stdout:
         return None
     img = cv2.imdecode(np.frombuffer(result.stdout, np.uint8), cv2.IMREAD_COLOR)
     return img
+
+
+def diagnose_adb():
+    """截图失败时给出可操作的原因判断，而不是干巴巴一句「检查连接」"""
+    try:
+        r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        return f"adb 命令本身执行失败: {e}（adb.exe 是否在当前目录或 PATH 中？）"
+    if r.returncode != 0:
+        return f"adb devices 返回码 {r.returncode}: {(r.stderr or '').strip()[:120]}"
+    lines = [l.strip() for l in (r.stdout or "").splitlines()[1:] if l.strip()]
+    if not lines:
+        return ("没有检测到任何设备 -> 数据线没插好 / 手机 USB 模式是「仅充电」"
+                "（下拉通知栏改成「传输文件」）/ 换根线或换个 USB 口")
+    if any("unauthorized" in l for l in lines):
+        return "设备未授权 -> 看手机屏幕，在「允许 USB 调试」弹窗点允许并勾选「始终允许」"
+    if any("offline" in l for l in lines):
+        return "设备状态 offline -> 拔插一次数据线，或执行 adb kill-server 后重试"
+    if any("device" in l for l in lines):
+        return "adb 能看到设备但截不到图 -> 可能手机锁屏中，或系统限制了截屏权限"
+    return "设备状态异常: " + " | ".join(lines)
+
+
+def online_devices():
+    """返回处于 device 状态（已授权）的设备列表"""
+    try:
+        r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return []
+    res = []
+    for line in (r.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            res.append(parts[0])
+    return res
+
+
+def load_wireless_ip():
+    try:
+        with open(WIRELESS_IP_FILE, "r", encoding="utf-8") as f:
+            ip = f.read().strip()
+        return ip or None
+    except Exception:
+        return None
+
+
+def pick_device():
+    """启动时决定用哪个设备；无线优先，避免 USB 抖动影响主流程"""
+    global ADB_SERIAL
+    ip = load_wireless_ip()
+    wireless = f"{ip}:{WIRELESS_PORT}" if ip else None
+    devs = online_devices()
+
+    if wireless and wireless not in devs:
+        print(f"🔌 尝试连接无线设备 {wireless} ...")
+        try:
+            r = subprocess.run(["adb", "connect", wireless], capture_output=True, text=True, timeout=15)
+            print("   " + (((r.stdout or "") + (r.stderr or "")).strip() or "已尝试"))
+        except Exception as e:
+            print(f"   ⚠️ {e}")
+        devs = online_devices()
+
+    if not devs:
+        print("⚠️ 当前没有任何设备在线（USB 未连、无线未连）")
+        return
+
+    if wireless and wireless in devs:
+        ADB_SERIAL = wireless
+        print(f"✅ 使用无线设备: {wireless}（断线会自动重连）")
+    elif len(devs) == 1:
+        ADB_SERIAL = devs[0]
+        print(f"✅ 使用设备: {devs[0]}")
+    else:
+        ADB_SERIAL = wireless if (wireless in devs) else devs[0]
+        print(f"⚠️ 检测到多个设备 {devs}，使用: {ADB_SERIAL}")
+
+
+def try_wireless_reconnect():
+    """断线自愈：无设备在线时，按 wireless_ip.txt 重新连接"""
+    global ADB_SERIAL
+    if online_devices():
+        return True
+    ip = load_wireless_ip()
+    if not ip:
+        return False
+    target = f"{ip}:{WIRELESS_PORT}"
+    print(f"🔌 尝试无线重连 {target} ...")
+    try:
+        r = subprocess.run(["adb", "connect", target], capture_output=True, text=True, timeout=15)
+        msg = ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception as e:
+        msg = str(e)
+    time.sleep(1.0)
+    if target in online_devices():
+        ADB_SERIAL = target
+        print(f"   ✅ 无线重连成功  {msg}")
+        return True
+    print(f"   ❌ 无线重连失败  {msg}")
+    return False
 
 
 def normalize_text(s: str) -> str:
@@ -132,8 +241,12 @@ def save_click_debug(screen, x, y, target, text, score, seq, ts):
     cv2.putText(vis, label, (10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
     safe_target = re.sub(r"[^\w\u4e00-\u9fff]+", "_", target)
     path = os.path.join(DEBUG_DIR, f"{ts}_{seq:04d}_{safe_target}_{x}_{y}.png")
-    cv2.imwrite(path, vis)
-    return path
+    # cv2.imwrite 在 Windows 下无法写入含中文的路径，改用 imencode + tofile
+    ok, buf = cv2.imencode(".png", vis)
+    if ok:
+        buf.tofile(path)
+        return path
+    return None
 
 
 def log_click(screen, target, text, score, x, y, candidates):
@@ -259,15 +372,32 @@ print("🚀 汽水音乐自动看广告脚本启动（OCR 文字识别）")
 print(f"   目标: {TARGETS}  置信度>={OCR_SCORE}  轮询={POLL_INTERVAL}s")
 print(f"   点击调试图目录: {DEBUG_DIR}")
 print(f"   无冷却目标: {sorted(NO_COOLDOWN_TARGETS)}")
+_wip = load_wireless_ip()
+print(f"   无线调试  : {f'{_wip}:{WIRELESS_PORT}' if _wip else '未配置（运行「开启无线调试.bat」可取消 USB 依赖）'}")
+pick_device()
 
 miss_count = 0
+adb_fail = 0
 while True:
     try:
         screen = screenshot()
         if screen is None:
-            print("⚠️ 截图失败，检查 adb 连接")
+            adb_fail += 1
+            print(f"⚠️ 截图失败（连续第 {adb_fail} 次）")
+            # 首次失败立即处理，之后每 3 次重试一次，避免刷屏
+            if adb_fail == 1 or adb_fail % 3 == 0:
+                if not online_devices():
+                    print("   >>> 诊断:", diagnose_adb())
+                    if try_wireless_reconnect():
+                        adb_fail = 0
+                        continue
+                else:
+                    print("   >>> 诊断:", diagnose_adb())
             time.sleep(3)
             continue
+        if adb_fail:
+            print(f"✅ 截图恢复正常（此前连续失败 {adb_fail} 次）")
+            adb_fail = 0
 
         sh_h = screen.shape[0]
         is_live = any(text in ["关注", "更多直播"] and cy < sh_h * 0.25 for text, score, cx, cy in run_ocr(screen))
